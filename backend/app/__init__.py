@@ -1,0 +1,1 @@
+"""PathSense AI backend application."""
