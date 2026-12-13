@@ -1,0 +1,4 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.pathsense.ai.data.model.** { *; }
+-keepattributes Signature
+-keepattributes *Annotation*
