@@ -33,7 +33,7 @@ class HazardReport(Base):
     longitude: Mapped[float] = mapped_column(Float, nullable=False)
     location: Mapped[object] = mapped_column(GeoPoint(), nullable=False)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, default="MEDIUM")
-    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
     direction: Mapped[str | None] = mapped_column(String(32))
     distance_category: Mapped[str | None] = mapped_column(String(16))
     verification_status: Mapped[str] = mapped_column(String(16), nullable=False, default="unverified")

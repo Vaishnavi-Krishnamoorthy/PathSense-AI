@@ -22,8 +22,13 @@ class Settings(BaseSettings):
     def validate_security_settings(self) -> "Settings":
         if self.access_token_expire_minutes < 1:
             raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be at least 1")
-        if self.app_env.lower() == "production" and len(self.jwt_secret_key) < 32:
-            raise ValueError("JWT_SECRET_KEY must contain at least 32 characters in production")
+        if self.app_env.lower() == "production":
+            if len(self.jwt_secret_key) < 32:
+                raise ValueError("JWT_SECRET_KEY must contain at least 32 characters in production")
+            if not self.database_url.startswith("postgresql+psycopg://"):
+                raise ValueError("DATABASE_URL must use PostgreSQL with psycopg in production")
+            if "*" in self.cors_origin_list:
+                raise ValueError("CORS_ORIGINS cannot contain '*' in production")
         if self.jwt_algorithm != "HS256":
             raise ValueError("JWT_ALGORITHM must be HS256")
         return self

@@ -5,13 +5,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import AuthContext, get_auth_context, get_current_user
-from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.database.connection import get_db
 from app.models.user import RevokedToken, User
 from app.schemas.auth import LoginRequest, MessageResponse, TokenResponse
 from app.schemas.user import UserCreate, UserRead
-from app.services.auth_service import authenticate_user, normalize_email, register_user
+from app.services.auth_service import authenticate_user, register_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 

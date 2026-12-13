@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 class UserCreate(BaseModel):
@@ -45,3 +45,19 @@ class UserPreferenceUpdate(BaseModel):
     notification_radius_m: int | None = Field(default=None, ge=50, le=50_000)
     min_severity: str | None = Field(default=None, pattern="^(LOW|MEDIUM|HIGH|CRITICAL)$")
     category_filters: list[str] | None = None
+
+    @model_validator(mode="after")
+    def non_nullable_preferences_cannot_be_null(self):
+        non_nullable_fields = {
+            "accessible_mode",
+            "voice_guidance_enabled",
+            "notification_radius_m",
+            "min_severity",
+            "category_filters",
+        }
+        explicit_nulls = sorted(
+            field for field in non_nullable_fields if field in self.model_fields_set and getattr(self, field) is None
+        )
+        if explicit_nulls:
+            raise ValueError(f"Fields cannot be null: {', '.join(explicit_nulls)}")
+        return self

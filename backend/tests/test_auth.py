@@ -1,3 +1,12 @@
+from datetime import datetime, timedelta, timezone
+import uuid
+
+import jwt
+from sqlalchemy import select
+
+from app.database.connection import SessionLocal
+from app.models.user import User
+from app.core.security import verify_password
 from tests.conftest import login_user, register_user
 
 
@@ -6,6 +15,10 @@ def test_register_hashes_password_and_login_works(client):
     assert created["email"] == "walker@example.com"
     assert "password" not in created
     assert "password_hash" not in created
+    with SessionLocal() as db:
+        stored_user = db.scalar(select(User).where(User.email == "walker@example.com"))
+        assert stored_user.password_hash != "correct-horse-12"
+        assert verify_password("correct-horse-12", stored_user.password_hash)
 
     token = login_user(client, "WALKER@example.com")
     response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
@@ -36,6 +49,25 @@ def test_logout_revokes_access_token(client):
     headers = {"Authorization": f"Bearer {token}"}
     assert client.post("/api/auth/logout", headers=headers).status_code == 200
     assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
+def test_expired_jwt_is_rejected(client):
+    created = register_user(client, "expired@example.com")
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "sub": created["id"],
+            "jti": str(uuid.uuid4()),
+            "iat": now - timedelta(minutes=2),
+            "exp": now - timedelta(minutes=1),
+        },
+        "test-secret-key-for-pathsense-only",
+        algorithm="HS256",
+    )
+    response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+    malformed = client.get("/api/auth/me", headers={"Authorization": "Bearer not-a-jwt"})
+    assert malformed.status_code == 401
 
 
 def test_openapi_describes_auth_and_request_schemas(client):

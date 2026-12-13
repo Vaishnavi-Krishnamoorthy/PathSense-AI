@@ -55,6 +55,33 @@ def test_report_owner_is_required_for_update_and_delete(client):
     assert client.delete(f"/api/hazards/{hazard_id}", headers=other_headers).status_code == 403
 
 
+def test_non_nullable_hazard_fields_reject_explicit_null(client):
+    headers = authenticated(client, "null-update@example.com")
+    created = client.post("/api/hazards", headers=headers, json=hazard_payload())
+    hazard_id = created.json()["id"]
+
+    for invalid_update in (
+        {"description": None},
+        {"category": None},
+        {"latitude": None, "longitude": None},
+        {"severity": None},
+        {"confidence": None},
+        {"status": None},
+    ):
+        response = client.put(f"/api/hazards/{hazard_id}", headers=headers, json=invalid_update)
+        assert response.status_code == 422, response.text
+
+
+def test_category_update_is_reflected_in_hazard_history(client):
+    headers = authenticated(client, "category-history@example.com")
+    created = client.post("/api/hazards", headers=headers, json=hazard_payload())
+    hazard_id = created.json()["id"]
+    updated = client.put(f"/api/hazards/{hazard_id}", headers=headers, json={"category": "obstacle"})
+    assert updated.status_code == 200
+    history = client.get(f"/api/hazards/{hazard_id}/history").json()
+    assert history[-1]["snapshot"]["category"] == "obstacle"
+
+
 def test_invalid_coordinates_category_and_payload_are_rejected(client):
     headers = authenticated(client, "reporter@example.com")
     invalid = client.post("/api/hazards", headers=headers, json=hazard_payload(latitude=95))
@@ -81,6 +108,24 @@ def test_nearby_uses_radius_distance_and_filters(client):
     assert client.get("/api/hazards/nearby", params={"latitude": -91, "longitude": 0}).status_code == 422
 
 
+def test_hazard_list_filters_and_pagination(client):
+    categories = client.get("/api/hazards/categories")
+    assert categories.status_code == 200
+    assert "pothole" in {category["slug"] for category in categories.json()}
+    headers = authenticated(client, "list@example.com")
+    high = client.post("/api/hazards", headers=headers, json=hazard_payload())
+    low = client.post("/api/hazards", headers=headers, json=hazard_payload(severity="LOW", category="obstacle"))
+    assert high.status_code == 201 and low.status_code == 201
+
+    filtered = client.get("/api/hazards", params={"severity": "HIGH", "category": "pothole"})
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["items"][0]["id"] == high.json()["id"]
+    page = client.get("/api/hazards", params={"limit": 1, "offset": 1})
+    assert page.json()["total"] == 2
+    assert len(page.json()["items"]) == 1
+
+
 def test_temporary_hazards_expire_and_history_is_recorded(client):
     headers = authenticated(client, "reporter@example.com")
     created = client.post(
@@ -89,7 +134,7 @@ def test_temporary_hazards_expire_and_history_is_recorded(client):
         json=hazard_payload(expires_at=(datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()),
     )
     hazard_id = created.json()["id"]
-    # Expiry timestamps in SQLite are compared consistently after replacement with a past value by the test route's owner update.
+    # SQLite drops timezone metadata, so force the expiry into the past for this service-path check.
     from app.database.connection import SessionLocal
     from app.models.hazard import HazardReport
     with SessionLocal() as db:

@@ -23,7 +23,7 @@ router = APIRouter(prefix="/hazards", tags=["Verification and history"])
     status_code=status.HTTP_201_CREATED,
     summary="Verify or resolve a hazard report",
     description="Records a community verification vote. Reporters cannot verify their own submissions; every vote is retained as history.",
-    responses={401: {"description": "Missing, expired, or revoked token"}, 403: {"description": "Reporter cannot verify their own report"}, 404: {"description": "Hazard not found"}},
+    responses={401: {"description": "Missing, expired, or revoked token"}, 403: {"description": "Reporter cannot verify their own report"}, 404: {"description": "Hazard not found"}, 409: {"description": "Hazard is inactive"}},
 )
 def verify_hazard(
     hazard_id: uuid.UUID,

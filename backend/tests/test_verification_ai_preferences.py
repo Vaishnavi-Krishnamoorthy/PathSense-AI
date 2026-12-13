@@ -34,6 +34,39 @@ def test_verification_records_votes_and_blocks_reporter(client):
     assert len(client.get(f"/api/hazards/{hazard_id}/verification").json()) == 1
 
 
+def test_disputed_and_resolved_votes_update_report_state(client):
+    owner_headers = headers_for(client, "state-owner@example.com")
+    first_voter_headers = headers_for(client, "state-voter-one@example.com")
+    second_voter_headers = headers_for(client, "state-voter-two@example.com")
+    created = client.post(
+        "/api/hazards",
+        headers=owner_headers,
+        json={"category": "obstacle", "description": "Temporary barrier across path", "latitude": 12, "longitude": 78},
+    )
+    hazard_id = created.json()["id"]
+    disputed = client.post(
+        f"/api/hazards/{hazard_id}/verification", headers=first_voter_headers, json={"status": "disputed"}
+    )
+    assert disputed.status_code == 201
+    assert client.get(f"/api/hazards/{hazard_id}").json()["verification_status"] == "disputed"
+    repeated = client.post(
+        f"/api/hazards/{hazard_id}/verification", headers=first_voter_headers, json={"status": "verified"}
+    )
+    assert repeated.status_code == 201
+    assert client.get(f"/api/hazards/{hazard_id}").json()["verification_status"] == "verified"
+    resolved = client.post(
+        f"/api/hazards/{hazard_id}/verification", headers=second_voter_headers, json={"status": "resolved"}
+    )
+    assert resolved.status_code == 201
+    report = client.get(f"/api/hazards/{hazard_id}").json()
+    assert report["status"] == "resolved"
+    assert report["verification_status"] == "verified"
+    assert len(client.get(f"/api/hazards/{hazard_id}/verification").json()) == 3
+    assert client.post(
+        f"/api/hazards/{hazard_id}/verification", headers=owner_headers, json={"status": "verified"}
+    ).status_code == 409
+
+
 def test_ai_events_are_validated_and_not_added_to_community_map(client):
     headers = headers_for(client, "device@example.com")
     payload = {
@@ -58,6 +91,8 @@ def test_ai_events_are_validated_and_not_added_to_community_map(client):
 
     invalid = {**payload, "hazards": [{**payload["hazards"][0], "confidence": 1.4}]}
     assert client.post("/api/ai/detections", headers=headers, json=invalid).status_code == 422
+    invalid_bbox = {**payload, "hazards": [{**payload["hazards"][0], "bbox": [120, 100, 10, 50]}]}
+    assert client.post("/api/ai/detections", headers=headers, json=invalid_bbox).status_code == 422
     mismatched_flag = {"detected": False, "hazards": payload["hazards"], "location": payload["location"]}
     assert client.post("/api/ai/detections", headers=headers, json=mismatched_flag).status_code == 422
 
@@ -77,3 +112,17 @@ def test_accessibility_preferences_can_be_updated(client):
     assert updated.json()["category_filters"] == ["pothole"]
     invalid = client.put("/api/users/me/preferences", headers=headers, json={"category_filters": ["missing"]})
     assert invalid.status_code == 422
+
+
+def test_non_nullable_preferences_reject_explicit_null(client):
+    headers = headers_for(client, "prefs-null@example.com")
+    client.get("/api/users/me/preferences", headers=headers)
+    for invalid_update in (
+        {"accessible_mode": None},
+        {"voice_guidance_enabled": None},
+        {"notification_radius_m": None},
+        {"min_severity": None},
+        {"category_filters": None},
+    ):
+        response = client.put("/api/users/me/preferences", headers=headers, json=invalid_update)
+        assert response.status_code == 422, response.text

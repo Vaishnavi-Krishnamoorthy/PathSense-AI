@@ -74,6 +74,12 @@ class HazardUpdate(BaseModel):
 
     @model_validator(mode="after")
     def coordinates_must_be_updated_together(self):
+        non_nullable_fields = {"category", "description", "latitude", "longitude", "severity", "confidence", "status"}
+        explicit_nulls = sorted(
+            field for field in non_nullable_fields if field in self.model_fields_set and getattr(self, field) is None
+        )
+        if explicit_nulls:
+            raise ValueError(f"Fields cannot be null: {', '.join(explicit_nulls)}")
         if (self.latitude is None) != (self.longitude is None):
             raise ValueError("latitude and longitude must be provided together")
         if self.expires_at is not None:

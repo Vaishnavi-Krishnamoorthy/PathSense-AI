@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user
 from app.database.connection import get_db
 from app.models.user import User
-from app.schemas.hazard import HazardCreate, HazardRead, ReportSubmission
+from app.schemas.hazard import HazardCreate, ReportSubmission
 from app.services.hazard_service import create_hazard, expire_stale_hazards, find_possible_duplicates, serialize_hazard
 
 router = APIRouter(prefix="/reports", tags=["Community reports"])

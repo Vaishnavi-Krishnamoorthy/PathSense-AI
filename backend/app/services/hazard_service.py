@@ -23,10 +23,9 @@ CATEGORY_SEEDS = [
 
 def ensure_categories(db: Session) -> None:
     existing = set(db.scalars(select(HazardCategory.slug)).all())
-    for slug, name in CATEGORY_SEEDS:
-        if slug not in existing:
-            db.add(HazardCategory(slug=slug, name=name))
-    if len(existing) != len(CATEGORY_SEEDS):
+    missing = [(slug, name) for slug, name in CATEGORY_SEEDS if slug not in existing]
+    if missing:
+        db.add_all(HazardCategory(slug=slug, name=name) for slug, name in missing)
         db.commit()
 
 
@@ -186,7 +185,7 @@ def update_hazard(db: Session, hazard: HazardReport, payload: HazardUpdate, acto
         category = get_category(db, updates.pop("category"))
         if category is None:
             raise LookupError("Unknown hazard category")
-        hazard.category_id = category.id
+        hazard.category = category
     if "severity" in updates and updates["severity"] is not None:
         updates["severity"] = updates["severity"].value
     if "status" in updates and updates["status"] is not None:
