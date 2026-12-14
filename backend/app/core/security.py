@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import jwt
 from pwdlib import PasswordHash
+from pwdlib.exceptions import UnknownHashError
 
 from app.core.config import get_settings
 
@@ -16,7 +17,7 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         return password_hasher.verify(password, password_hash)
-    except (ValueError, TypeError):
+    except (UnknownHashError, ValueError, TypeError):
         return False
 
 

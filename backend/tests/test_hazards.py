@@ -111,7 +111,16 @@ def test_nearby_uses_radius_distance_and_filters(client):
 def test_hazard_list_filters_and_pagination(client):
     categories = client.get("/api/hazards/categories")
     assert categories.status_code == 200
-    assert "pothole" in {category["slug"] for category in categories.json()}
+    assert {category["slug"] for category in categories.json()} == {
+        "pothole",
+        "obstacle",
+        "construction",
+        "stairs",
+        "blocked_path",
+        "uneven_surface",
+        "traffic",
+        "other",
+    }
     headers = authenticated(client, "list@example.com")
     high = client.post("/api/hazards", headers=headers, json=hazard_payload())
     low = client.post("/api/hazards", headers=headers, json=hazard_payload(severity="LOW", category="obstacle"))

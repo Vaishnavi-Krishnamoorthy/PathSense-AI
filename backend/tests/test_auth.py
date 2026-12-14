@@ -43,6 +43,21 @@ def test_invalid_credentials_and_unauthorized_access_fail(client):
     assert client.post("/api/hazards", json={}).status_code == 401
 
 
+def test_malformed_stored_password_hash_is_reported_as_invalid_credentials(client):
+    register_user(client, "broken-hash@example.com")
+    with SessionLocal() as db:
+        stored_user = db.scalar(select(User).where(User.email == "broken-hash@example.com"))
+        stored_user.password_hash = "not-a-valid-password-hash"
+        db.commit()
+
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "broken-hash@example.com", "password": "correct-horse-12"},
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid email or password"
+
+
 def test_logout_revokes_access_token(client):
     register_user(client, "walker@example.com")
     token = login_user(client, "walker@example.com")
