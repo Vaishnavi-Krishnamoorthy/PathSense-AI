@@ -9,13 +9,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,6 +59,8 @@ fun NearbyHazardsScreen(
     radiusMeters: Int,
     onRefresh: (announce: Boolean) -> Unit,
     onReadAllAloud: () -> Unit,
+    onNextHazard: () -> Unit,
+    onClearCategoryFilter: () -> Unit,
     onSpeakHazard: (HazardRead) -> Unit,
     onVerifyHazard: (hazardId: String, vote: String) -> Unit,
     onOpenReportHazard: () -> Unit,
@@ -104,12 +109,39 @@ fun NearbyHazardsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                AccessibleActionButton(
-                    label = "Read Nearby Hazards Aloud",
-                    subtitle = "Speaks the closest hazards from FastAPI GPS query",
-                    icon = Icons.AutoMirrored.Filled.VolumeUp,
-                    onClick = onReadAllAloud
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AccessibleActionButton(
+                        label = "Read Aloud",
+                        icon = Icons.AutoMirrored.Filled.VolumeUp,
+                        minHeight = 60.dp,
+                        onClick = onReadAllAloud,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AccessibleSecondaryButton(
+                        label = "Next Hazard",
+                        icon = Icons.AutoMirrored.Filled.NavigateNext,
+                        minHeight = 60.dp,
+                        onClick = onNextHazard,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (!nearbyState.selectedCategoryFilter.isNullOrBlank()) {
+                item {
+                    AssistChip(
+                        onClick = onClearCategoryFilter,
+                        label = {
+                            Text("Filtered by: ${HazardSpeechFormatter.formatReadableClass(nearbyState.selectedCategoryFilter)} (Tap to clear)")
+                        },
+                        trailingIcon = {
+                            Icon(Icons.Default.Clear, contentDescription = "Clear category filter")
+                        }
+                    )
+                }
             }
 
             item {
@@ -171,14 +203,16 @@ fun NearbyHazardsScreen(
                 }
             }
 
-            items(nearbyState.hazards, key = { it.id }) { hazard ->
+            itemsIndexed(nearbyState.hazards, key = { _, item -> item.id }) { index, hazard ->
+                val isSelected = index == nearbyState.currentIndex
                 val sev = HazardSeverity.fromWire(hazard.severity)
-                val border = when (sev) {
-                    HazardSeverity.CRITICAL, HazardSeverity.HIGH -> PathSenseColors.DangerRed
-                    HazardSeverity.MEDIUM -> PathSenseColors.AmberPrimary
-                    HazardSeverity.LOW -> PathSenseColors.CyanAccent
+                val border = when {
+                    isSelected -> PathSenseColors.GreenSafe
+                    sev == HazardSeverity.CRITICAL || sev == HazardSeverity.HIGH -> PathSenseColors.DangerRed
+                    sev == HazardSeverity.MEDIUM -> PathSenseColors.AmberPrimary
+                    else -> PathSenseColors.CyanAccent
                 }
-                val distanceLabel = hazard.distanceM?.roundToInt()?.let { "${it}m away" } ?: "Nearby"
+                val distanceLabel = hazard.distanceM?.roundToInt()?.let { "${it}m away" } ?: "Distance unavailable"
 
                 AccessibleStatusCard(borderColor = border) {
                     Text(

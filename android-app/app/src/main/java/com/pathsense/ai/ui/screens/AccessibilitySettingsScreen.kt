@@ -52,12 +52,15 @@ import com.pathsense.ai.ui.components.AccessibleSecondaryButton
 import com.pathsense.ai.ui.components.AccessibleSectionHeading
 import com.pathsense.ai.ui.components.AccessibleStatusCard
 import com.pathsense.ai.ui.components.AccessibleToggleRow
+import com.pathsense.ai.voice.OfflineSpeechCapability
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccessibilitySettingsScreen(
     config: AccessibilityConfig,
+    availableLanguageTags: List<String>,
+    offlineSpeechCapability: OfflineSpeechCapability,
     modelState: ModelState,
     authState: AuthUiState,
     serverUrl: String,
@@ -148,6 +151,31 @@ fun AccessibilitySettingsScreen(
                 }
             )
 
+            AccessibleToggleRow(
+                title = "Voice Screen & Navigation Hints",
+                subtitle = "Announces welcome prompt and arrival guidance when switching screens",
+                checked = config.voiceNavigationHintsEnabled,
+                onCheckedChange = { enabled ->
+                    onUpdateConfig(false) { it.copy(voiceNavigationHintsEnabled = enabled) }
+                }
+            )
+
+            AccessibleToggleRow(
+                title = "Prefer Offline Speech Recognition",
+                subtitle = when (offlineSpeechCapability) {
+                    OfflineSpeechCapability.ON_DEVICE_AVAILABLE ->
+                        "On-device offline recognizer is available for privacy & offline commands"
+                    OfflineSpeechCapability.SYSTEM_RECOGNIZER_WITH_OFFLINE_HINT ->
+                        "Requests offline speech pack from system recognizer when installed"
+                    OfflineSpeechCapability.UNAVAILABLE ->
+                        "No speech recognition service detected on this device"
+                },
+                checked = config.preferOfflineSpeech,
+                onCheckedChange = { enabled ->
+                    onUpdateConfig(false) { it.copy(preferOfflineSpeech = enabled) }
+                }
+            )
+
             AccessibleStatusCard {
                 Text(
                     text = String.format(Locale.US, "Speech Speed: %.2fx", config.speechRate),
@@ -162,6 +190,18 @@ fun AccessibilitySettingsScreen(
                     modifier = Modifier.semantics { contentDescription = "Speech Speed slider" }
                 )
                 Text(
+                    text = "Speech Volume: ${(config.speechVolume * 100).toInt()}%",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Slider(
+                    value = config.speechVolume,
+                    onValueChange = { vol ->
+                        onUpdateConfig(false) { it.copy(speechVolume = vol) }
+                    },
+                    valueRange = 0.2f..1.0f,
+                    modifier = Modifier.semantics { contentDescription = "Speech Volume slider" }
+                )
+                Text(
                     text = String.format(Locale.US, "Speech Pitch: %.2f", config.speechPitch),
                     style = MaterialTheme.typography.titleMedium
                 )
@@ -173,6 +213,21 @@ fun AccessibilitySettingsScreen(
                     valueRange = 0.8f..1.4f,
                     modifier = Modifier.semantics { contentDescription = "Speech Pitch slider" }
                 )
+                Text(
+                    text = "Speech Language: ${config.speechLanguageTag}",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    availableLanguageTags.forEach { tag ->
+                        FilterChip(
+                            selected = config.speechLanguageTag == tag,
+                            onClick = {
+                                onUpdateConfig(false) { it.copy(speechLanguageTag = tag) }
+                            },
+                            label = { Text(tag) }
+                        )
+                    }
+                }
                 AccessibleSecondaryButton(
                     label = "Test Voice & Vibration",
                     icon = Icons.AutoMirrored.Filled.VolumeUp,

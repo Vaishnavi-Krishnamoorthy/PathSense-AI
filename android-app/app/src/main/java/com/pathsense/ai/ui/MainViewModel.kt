@@ -20,15 +20,30 @@ import com.pathsense.ai.data.model.UserRead
 import com.pathsense.ai.data.repository.AuthResult
 import com.pathsense.ai.data.repository.HazardRepository
 import com.pathsense.ai.location.AndroidGpsProvider
+import com.pathsense.ai.navigation.DestinationWaypoint
+import com.pathsense.ai.navigation.RouteGuidanceState
+import com.pathsense.ai.navigation.RouteNavigationEngine
+import com.pathsense.ai.ui.navigation.Routes
+import com.pathsense.ai.voice.DialogueOutcome
+import com.pathsense.ai.voice.DialogueState
+import com.pathsense.ai.voice.OfflineSpeechCapability
+import com.pathsense.ai.voice.VoiceIntent
+import com.pathsense.ai.voice.VoiceListeningState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class AuthUiState(
     val isAuthenticated: Boolean = false,
@@ -53,6 +68,8 @@ data class LiveDetectionUiState(
 data class NearbyUiState(
     val hazards: List<HazardRead> = emptyList(),
     val categories: List<HazardCategoryRead> = HazardRepository.DEFAULT_CATEGORIES,
+    val selectedCategoryFilter: String? = null,
+    val currentIndex: Int = 0,
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
     val lastSyncedAtMs: Long? = null
@@ -60,9 +77,17 @@ data class NearbyUiState(
 
 data class ReportUiState(
     val isSubmitting: Boolean = false,
+    val prefilledCategory: String = "pothole",
+    val prefilledDescription: String = "",
     val successMessage: String? = null,
     val errorMessage: String? = null
 )
+
+sealed class VoiceNavigationEvent {
+    data class NavigateTo(val route: String) : VoiceNavigationEvent()
+    data object GoHome : VoiceNavigationEvent()
+    data object PopBack : VoiceNavigationEvent()
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -71,12 +96,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val detector = container.hazardDetector
     val gpsProvider = container.gpsProvider
     val ttsEngine = container.ttsEngine
+    val voiceRecognitionManager = container.voiceRecognitionManager
 
     val config: StateFlow<AccessibilityConfig> = preferences.config
     val modelState: StateFlow<ModelState> = detector.modelState
     val gpsState: StateFlow<GpsState> = gpsProvider.gpsState
     val ttsStatus: StateFlow<TtsStatus> = ttsEngine.status
     val lastSpokenText: StateFlow<String?> = ttsEngine.lastSpokenText
+    val availableLanguageTags: StateFlow<List<String>> = ttsEngine.availableLanguageTags
+    val voiceListeningState: StateFlow<VoiceListeningState> = voiceRecognitionManager.listeningState
+    val offlineSpeechCapability: StateFlow<OfflineSpeechCapability> =
+        voiceRecognitionManager.offlineCapability
 
     private val _authState = MutableStateFlow(
         AuthUiState(
@@ -96,11 +126,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _reportState = MutableStateFlow(ReportUiState())
     val reportState: StateFlow<ReportUiState> = _reportState.asStateFlow()
 
+    private val _routeState = MutableStateFlow(RouteGuidanceState())
+    val routeState: StateFlow<RouteGuidanceState> = _routeState.asStateFlow()
+
     private val _serverUrlInput = MutableStateFlow(preferences.serverBaseUrl)
     val serverUrlInput: StateFlow<String> = _serverUrlInput.asStateFlow()
 
     private val _settingsMessage = MutableStateFlow<String?>(null)
     val settingsMessage: StateFlow<String?> = _settingsMessage.asStateFlow()
+
+    private val _voicePromptBanner = MutableStateFlow<String?>(null)
+    val voicePromptBanner: StateFlow<String?> = _voicePromptBanner.asStateFlow()
+
+    private val _dialogueState = MutableStateFlow<DialogueState>(DialogueState.Idle)
+    val dialogueState: StateFlow<DialogueState> = _dialogueState.asStateFlow()
+
+    private val _currentRoute = MutableStateFlow(Routes.HOME)
+    val currentRoute: StateFlow<String> = _currentRoute.asStateFlow()
+
+    private val _navigationEvents = MutableSharedFlow<VoiceNavigationEvent>(extraBufferCapacity = 8)
+    val navigationEvents: SharedFlow<VoiceNavigationEvent> = _navigationEvents.asSharedFlow()
 
     private var nearbyPollingJob: Job? = null
     private var lastNearbyPollLat: Double? = null
@@ -109,14 +154,633 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastTelemetrySentMs: Long = 0L
     private val announcedNearbyIds = mutableSetOf<String>()
 
+    private var activeRouteDestination: DestinationWaypoint? = null
+    private var isRouteActive: Boolean = false
+    private var lastSpokenRouteInstruction: String? = null
+    private var lastRouteInstructionDistance: Double? = null
+    private val announcedRouteHazardIds = mutableSetOf<String>()
+
+    private var welcomeSpoken = false
+    private var pendingAutoListenUtteranceId: String? = null
+    private var autoListenTimeoutJob: Job? = null
+
     init {
-        val initialCfg = preferences.config.value
-        ttsEngine.updateVoiceParameters(initialCfg.speechRate, initialCfg.speechPitch)
+        syncTtsParameters()
 
         if (container.authRepository.hasSavedSession()) {
             validateSavedSession()
         }
         loadCategories()
+        observeVoiceAndNavigationFeeds()
+    }
+
+    private fun observeVoiceAndNavigationFeeds() {
+        viewModelScope.launch {
+            ttsStatus.collect { status ->
+                if (status == TtsStatus.READY && !welcomeSpoken) {
+                    welcomeSpoken = true
+                    val cfg = preferences.config.value
+                    if (cfg.voiceGuidanceEnabled && cfg.voiceNavigationHintsEnabled) {
+                        val suffix = if (_authState.value.isAuthenticated || _authState.value.isGuestMode) {
+                            "Say Help me at any time for voice commands."
+                        } else {
+                            "Sign in, create an account, or say Continue offline."
+                        }
+                        ttsEngine.speakInstruction(
+                            text = "Welcome to PathSense AI. $suffix",
+                            voiceEnabled = true,
+                            flush = false
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            ttsEngine.utteranceCompleted.collect { completedId ->
+                if (pendingAutoListenUtteranceId == completedId) {
+                    pendingAutoListenUtteranceId = null
+                    autoListenTimeoutJob?.cancel()
+                    startVoiceListeningInternal()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            voiceRecognitionManager.transcripts.collect { transcript ->
+                handleVoiceTranscript(transcript)
+            }
+        }
+
+        viewModelScope.launch {
+            voiceRecognitionManager.listeningState.collect { st ->
+                if (st is VoiceListeningState.Error) {
+                    _voicePromptBanner.value = st.spokenMessage
+                    speakInstruction(st.spokenMessage)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            gpsState.collect { gps ->
+                recomputeRouteGuidance(gps, container.compassProvider.headingDegrees.value, _nearbyState.value.hazards)
+            }
+        }
+
+        viewModelScope.launch {
+            container.compassProvider.headingDegrees.collect { heading ->
+                recomputeRouteGuidance(gpsState.value, heading, _nearbyState.value.hazards)
+            }
+        }
+    }
+
+    fun onRouteChanged(route: String) {
+        _currentRoute.value = route
+        val cfg = preferences.config.value
+        if (cfg.voiceNavigationHintsEnabled && welcomeSpoken) {
+            val arrival = routeArrivalInstruction(route)
+            ttsEngine.speakInstruction(arrival, voiceEnabled = cfg.voiceGuidanceEnabled, flush = false)
+        }
+    }
+
+    fun startVoiceCommand() {
+        pendingAutoListenUtteranceId = null
+        autoListenTimeoutJob?.cancel()
+        if (!voiceRecognitionManager.hasMicrophonePermission()) {
+            val msg = "Microphone permission is required for voice commands."
+            _voicePromptBanner.value = msg
+            speakInstruction(msg)
+            return
+        }
+        ttsEngine.stop()
+        container.hapticManager.pulseGentle(preferences.config.value.vibrationEnabled)
+        startVoiceListeningInternal()
+    }
+
+    fun stopVoiceCommand() {
+        pendingAutoListenUtteranceId = null
+        autoListenTimeoutJob?.cancel()
+        voiceRecognitionManager.stopListening()
+    }
+
+    fun onMicrophonePermissionResult(granted: Boolean) {
+        if (granted) {
+            val msg = "Microphone permission granted. Tap Speak Command to give a voice command."
+            _voicePromptBanner.value = msg
+            speakInstruction(msg)
+            startVoiceCommand()
+        } else {
+            val msg = "Microphone permission denied. You can still operate every screen using TalkBack and buttons."
+            _voicePromptBanner.value = msg
+            speakInstruction(msg)
+        }
+    }
+
+    private fun startVoiceListeningInternal() {
+        val cfg = preferences.config.value
+        voiceRecognitionManager.startListening(
+            languageTag = cfg.speechLanguageTag,
+            preferOffline = cfg.preferOfflineSpeech
+        )
+    }
+
+    fun handleVoiceTranscript(transcript: String) {
+        val outcome = container.voiceDialogueManager.handleUtterance(transcript)
+        _dialogueState.value = container.voiceDialogueManager.state
+
+        when (outcome) {
+            is DialogueOutcome.PromptUser -> {
+                _voicePromptBanner.value = outcome.spokenPrompt
+                val uttId = ttsEngine.speakInstruction(
+                    text = outcome.spokenPrompt,
+                    voiceEnabled = preferences.config.value.voiceGuidanceEnabled,
+                    flush = true
+                )
+                if (outcome.listenAfterSpeech) {
+                    scheduleAutoListenAfterSpeech(uttId)
+                }
+            }
+
+            is DialogueOutcome.SubmitReport -> {
+                _reportState.update {
+                    it.copy(
+                        prefilledCategory = outcome.categorySlug,
+                        prefilledDescription = outcome.description
+                    )
+                }
+                submitCommunityReport(
+                    categorySlug = outcome.categorySlug,
+                    description = outcome.description,
+                    severity = outcome.severity,
+                    direction = "center",
+                    distanceCategory = "near",
+                    spokenSuccessOverride = "Your report has been submitted."
+                )
+            }
+
+            is DialogueOutcome.StartNavigation -> {
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.ROUTE))
+                startRouteNavigation(outcome.destinationQuery)
+            }
+
+            DialogueOutcome.ExecuteEmergencyGuidance -> {
+                announceEmergencyGuidance()
+            }
+
+            is DialogueOutcome.Cancelled -> {
+                _voicePromptBanner.value = outcome.spokenMessage
+                speakInstruction(outcome.spokenMessage)
+            }
+
+            is DialogueOutcome.DelegateIntent -> {
+                executeVoiceIntent(outcome.intent, transcript)
+            }
+        }
+    }
+
+    private fun scheduleAutoListenAfterSpeech(utteranceId: String?) {
+        autoListenTimeoutJob?.cancel()
+        if (utteranceId == null || ttsStatus.value != TtsStatus.READY) {
+            autoListenTimeoutJob = viewModelScope.launch {
+                delay(400L)
+                startVoiceListeningInternal()
+            }
+            return
+        }
+        pendingAutoListenUtteranceId = utteranceId
+        autoListenTimeoutJob = viewModelScope.launch {
+            delay(5_500L)
+            if (pendingAutoListenUtteranceId == utteranceId) {
+                pendingAutoListenUtteranceId = null
+                startVoiceListeningInternal()
+            }
+        }
+    }
+
+    private fun executeVoiceIntent(intent: VoiceIntent, rawTranscript: String) {
+        val signedInOrGuest = _authState.value.isAuthenticated || _authState.value.isGuestMode
+
+        when (intent) {
+            VoiceIntent.NavigateHome -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline before opening Home.")
+                } else {
+                    _navigationEvents.tryEmit(VoiceNavigationEvent.GoHome)
+                    speakInstruction("Opening home.")
+                }
+            }
+
+            VoiceIntent.GoBack -> {
+                if (_currentRoute.value == Routes.LIVE) {
+                    stopDetectionSession()
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.PopBack)
+                speakInstruction("Going back.")
+            }
+
+            is VoiceIntent.SearchNearbyHazards -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline first.")
+                    return
+                }
+                _nearbyState.update {
+                    it.copy(
+                        selectedCategoryFilter = intent.categoryFilter,
+                        currentIndex = 0
+                    )
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.NEARBY))
+                val searchAnnouncement = if (intent.categoryFilter != null) {
+                    "Searching for nearby ${HazardSpeechFormatter.formatReadableClass(intent.categoryFilter).lowercase()} hazards."
+                } else {
+                    "Searching for nearby hazards."
+                }
+                _voicePromptBanner.value = searchAnnouncement
+                speakInstruction(searchAnnouncement)
+                refreshNearbyHazards(announceSummary = true, categoryFilter = intent.categoryFilter)
+            }
+
+            VoiceIntent.NextHazard -> {
+                if (_currentRoute.value != Routes.NEARBY) {
+                    _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.NEARBY))
+                }
+                announceNextNearbyHazard()
+            }
+
+            VoiceIntent.RepeatLastAlert -> {
+                if (_currentRoute.value == Routes.NEARBY && _nearbyState.value.hazards.isNotEmpty()) {
+                    announceCurrentNearbyHazard()
+                } else {
+                    repeatLastAlert()
+                }
+            }
+
+            VoiceIntent.RepeatInstructions -> {
+                val fallback = routeArrivalInstruction(_currentRoute.value)
+                ttsEngine.repeatInstructions(
+                    voiceEnabled = preferences.config.value.voiceGuidanceEnabled,
+                    fallbackInstruction = fallback
+                )
+            }
+
+            is VoiceIntent.StartHazardReport -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Please sign in first to submit a community hazard report.")
+                    return
+                }
+                if (_authState.value.isGuestMode && preferences.accessToken.isNullOrBlank()) {
+                    val msg = "You are in offline guest mode. Sign in with an account to submit community reports to the server."
+                    _voicePromptBanner.value = msg
+                    speakInstruction(msg)
+                    return
+                }
+                if (!gpsState.value.hasFix) {
+                    gpsProvider.start()
+                    val msg = "Waiting for real GPS coordinates before reporting. Please wait for GPS lock and try again."
+                    _voicePromptBanner.value = msg
+                    speakInstruction(msg)
+                    return
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.REPORT))
+                val promptOutcome = container.voiceDialogueManager.startReportFlow(intent.categorySlug)
+                _dialogueState.value = container.voiceDialogueManager.state
+                if (promptOutcome is DialogueOutcome.PromptUser) {
+                    _voicePromptBanner.value = promptOutcome.spokenPrompt
+                    val uttId = ttsEngine.speakInstruction(
+                        promptOutcome.spokenPrompt,
+                        voiceEnabled = preferences.config.value.voiceGuidanceEnabled,
+                        flush = true
+                    )
+                    if (promptOutcome.listenAfterSpeech) {
+                        scheduleAutoListenAfterSpeech(uttId)
+                    }
+                }
+            }
+
+            is VoiceIntent.StartRouteNavigation -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline first.")
+                    return
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.ROUTE))
+                startRouteNavigation(intent.destinationQuery)
+            }
+
+            VoiceIntent.StopRouteNavigation -> {
+                stopRouteNavigation()
+            }
+
+            VoiceIntent.AnnounceLocationAndRoute -> {
+                announceLocationAndRouteStatus()
+            }
+
+            VoiceIntent.OpenLiveDetection -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline first.")
+                    return
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.LIVE))
+                speakInstruction("Opening live hazard detection.")
+            }
+
+            VoiceIntent.OpenProfile -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline to view your profile.")
+                    return
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.PROFILE))
+                announceUserProfile()
+            }
+
+            VoiceIntent.OpenSettings -> {
+                if (!signedInOrGuest) {
+                    speakInstruction("Sign in or say Continue offline to open settings.")
+                    return
+                }
+                _navigationEvents.tryEmit(VoiceNavigationEvent.NavigateTo(Routes.SETTINGS))
+                speakInstruction("Opening accessibility settings.")
+            }
+
+            VoiceIntent.OpenLogin -> {
+                exitGuestToSignIn()
+                speakInstruction("Opening sign in screen.")
+            }
+
+            VoiceIntent.ContinueOffline -> {
+                if (!_authState.value.isAuthenticated) {
+                    continueOfflineGuest()
+                } else {
+                    speakInstruction("You are already signed in.")
+                }
+            }
+
+            VoiceIntent.Help -> {
+                val helpMsg = "You can say: Open home, Go back, Find nearby hazards, Are there any potholes nearby, Tell me about the next hazard, Report a pothole, Start navigation, Start detection, Open my profile, Open settings, Repeat instructions, or Emergency assistance."
+                _voicePromptBanner.value = helpMsg
+                speakInstruction(helpMsg)
+            }
+
+            VoiceIntent.RequestEmergencyAssistance -> {
+                val outcome = container.voiceDialogueManager.startEmergencyFlow()
+                _dialogueState.value = container.voiceDialogueManager.state
+                if (outcome is DialogueOutcome.PromptUser) {
+                    _voicePromptBanner.value = outcome.spokenPrompt
+                    val uttId = ttsEngine.speakInstruction(
+                        outcome.spokenPrompt,
+                        voiceEnabled = preferences.config.value.voiceGuidanceEnabled,
+                        flush = true
+                    )
+                    if (outcome.listenAfterSpeech) {
+                        scheduleAutoListenAfterSpeech(uttId)
+                    }
+                }
+            }
+
+            VoiceIntent.ConfirmEmergencyAssistance -> {
+                announceEmergencyGuidance()
+            }
+
+            is VoiceIntent.AdjustSpeechRate -> {
+                updateAccessibilityConfig(syncBackend = false) { cfg ->
+                    cfg.copy(speechRate = (cfg.speechRate + intent.delta).coerceIn(0.8f, 1.6f))
+                }
+                val rate = preferences.config.value.speechRate
+                speakInstruction(String.format(Locale.US, "Speech speed set to %.2f times.", rate))
+            }
+
+            is VoiceIntent.AdjustSpeechVolume -> {
+                updateAccessibilityConfig(syncBackend = false) { cfg ->
+                    cfg.copy(speechVolume = (cfg.speechVolume + intent.delta).coerceIn(0.2f, 1.0f))
+                }
+                val pct = (preferences.config.value.speechVolume * 100).roundToInt()
+                speakInstruction("Speech volume set to $pct percent.")
+            }
+
+            is VoiceIntent.SetVoiceGuidance -> {
+                if (intent.enabled) {
+                    updateAccessibilityConfig(syncBackend = true) { it.copy(voiceGuidanceEnabled = true) }
+                    speakInstruction("Voice guidance enabled.")
+                } else {
+                    speakInstruction("Voice guidance muted.")
+                    updateAccessibilityConfig(syncBackend = true) { it.copy(voiceGuidanceEnabled = false) }
+                }
+            }
+
+            VoiceIntent.Affirmative,
+            VoiceIntent.Negative,
+            is VoiceIntent.FreeText -> {
+                val msg = if (rawTranscript.isBlank()) {
+                    "No command heard. Tap Speak Command and say Help me for options."
+                } else {
+                    "Command not recognized: $rawTranscript. Say Help me to hear supported commands."
+                }
+                _voicePromptBanner.value = msg
+                speakInstruction(msg)
+            }
+        }
+    }
+
+    fun startRouteNavigation(destinationQuery: String? = null) {
+        gpsProvider.start()
+        container.compassProvider.start()
+        startNearbyPolling()
+        announcedRouteHazardIds.clear()
+        lastSpokenRouteInstruction = null
+        lastRouteInstructionDistance = null
+        isRouteActive = true
+
+        if (destinationQuery.isNullOrBlank()) {
+            activeRouteDestination = null
+            recomputeRouteGuidance(
+                gpsState.value,
+                container.compassProvider.headingDegrees.value,
+                _nearbyState.value.hazards
+            )
+            val startMsg = "Navigation started in Guided Walk mode. ${RouteGuidanceState.SAFETY_DISCLAIMER}"
+            _voicePromptBanner.value = startMsg
+            speakInstruction(startMsg)
+            return
+        }
+
+        viewModelScope.launch {
+            speakInstruction("Navigation started. Looking up destination $destinationQuery.")
+            val lookup = container.destinationLookupHelper.resolveDestination(destinationQuery)
+            lookup.fold(
+                onSuccess = { waypoint ->
+                    activeRouteDestination = waypoint
+                    recomputeRouteGuidance(
+                        gpsState.value,
+                        container.compassProvider.headingDegrees.value,
+                        _nearbyState.value.hazards
+                    )
+                    val cur = _routeState.value
+                    val msg = "Destination set to ${waypoint.label}. ${cur.currentInstruction} ${RouteGuidanceState.SAFETY_DISCLAIMER}"
+                    _voicePromptBanner.value = msg
+                    speakInstruction(msg)
+                },
+                onFailure = { err ->
+                    activeRouteDestination = null
+                    recomputeRouteGuidance(
+                        gpsState.value,
+                        container.compassProvider.headingDegrees.value,
+                        _nearbyState.value.hazards
+                    )
+                    val msg = "${err.localizedMessage ?: "Destination lookup unavailable."} Switching to Guided Walk mode. ${RouteGuidanceState.SAFETY_DISCLAIMER}"
+                    _voicePromptBanner.value = msg
+                    speakInstruction(msg)
+                }
+            )
+        }
+    }
+
+    fun stopRouteNavigation() {
+        isRouteActive = false
+        activeRouteDestination = null
+        lastSpokenRouteInstruction = null
+        lastRouteInstructionDistance = null
+        container.compassProvider.stop()
+        _routeState.value = RouteGuidanceState(
+            isActive = false,
+            gpsStatus = gpsState.value.status,
+            gpsAccuracyMeters = gpsState.value.accuracyMeters
+        )
+        speakInstruction("Navigation stopped.")
+    }
+
+    fun repeatCurrentRouteInstruction() {
+        val state = _routeState.value
+        val msg = if (state.isActive) {
+            state.currentInstruction
+        } else {
+            "Route navigation is not active. Tap Start Guided Walk or enter a destination."
+        }
+        speakInstruction(msg)
+    }
+
+    fun announceRouteHazards() {
+        val hazards = _routeState.value.routeHazards
+        val accuracy = gpsState.value.accuracyMeters
+        if (hazards.isEmpty()) {
+            speakInstruction("No reported hazards along your immediate route corridor. Stay alert and proceed carefully.")
+        } else {
+            val summary = hazards.take(3).joinToString(" ") {
+                HazardSpeechFormatter.formatNearbyHazardAlert(it, accuracy)
+            }
+            speakInstruction("${hazards.size} hazards along your route. $summary")
+        }
+    }
+
+    private fun recomputeRouteGuidance(
+        gps: GpsState,
+        compassHeading: Float?,
+        nearbyHazards: List<HazardRead>
+    ) {
+        val computed = RouteNavigationEngine.evaluateRouteState(
+            isActive = isRouteActive,
+            destination = activeRouteDestination,
+            gps = gps,
+            compassHeadingDeg = compassHeading,
+            nearbyHazards = nearbyHazards
+        )
+        _routeState.value = computed
+
+        if (!isRouteActive || _currentRoute.value != Routes.ROUTE) return
+
+        val dist = computed.distanceToNextMeters
+        val movedEnough = dist == null || lastRouteInstructionDistance == null ||
+            abs(lastRouteInstructionDistance!! - dist) >= 20.0
+        val instructionChanged = computed.currentInstruction != lastSpokenRouteInstruction
+
+        if (computed.arrived && instructionChanged) {
+            lastSpokenRouteInstruction = computed.currentInstruction
+            lastRouteInstructionDistance = dist
+            speakInstruction(computed.currentInstruction)
+        } else if (instructionChanged && movedEnough) {
+            lastSpokenRouteInstruction = computed.currentInstruction
+            lastRouteInstructionDistance = dist
+            speakInstruction(computed.currentInstruction)
+        }
+
+        val urgentCorridorHazard = computed.routeHazards.firstOrNull { hazard ->
+            val hDist = hazard.distanceM ?: Double.MAX_VALUE
+            hDist <= 40.0 && hazard.id !in announcedRouteHazardIds
+        }
+        if (urgentCorridorHazard != null) {
+            announcedRouteHazardIds.add(urgentCorridorHazard.id)
+            val warning = "Route warning: ${HazardSpeechFormatter.formatNearbyHazardAlert(urgentCorridorHazard, gps.accuracyMeters)}"
+            ttsEngine.speakHazardAlert(
+                text = warning,
+                urgent = true,
+                voiceEnabled = preferences.config.value.voiceGuidanceEnabled
+            )
+            container.hapticManager.pulseUrgent(preferences.config.value.vibrationEnabled)
+        }
+    }
+
+    fun announceLocationAndRouteStatus() {
+        val gps = gpsState.value
+        val gpsMsg = if (gps.hasFix) {
+            String.format(
+                Locale.US,
+                "GPS locked at latitude %.4f, longitude %.4f, accuracy %d meters.",
+                gps.latitude ?: 0.0,
+                gps.longitude ?: 0.0,
+                gps.accuracyMeters?.roundToInt() ?: 0
+            )
+        } else {
+            "Location currently unavailable. Status: ${gps.status.name.lowercase().replace('_', ' ')}."
+        }
+        val routeMsg = if (_routeState.value.isActive) " ${_routeState.value.currentInstruction}" else ""
+        speakInstruction(gpsMsg + routeMsg)
+    }
+
+    fun announceEmergencyGuidance() {
+        val gps = gpsState.value
+        val locText = if (gps.hasFix) {
+            String.format(
+                Locale.US,
+                "Your current GPS coordinates are latitude %.5f, longitude %.5f.",
+                gps.latitude ?: 0.0,
+                gps.longitude ?: 0.0
+            )
+        } else {
+            "GPS lock is currently unavailable."
+        }
+        val msg = "Emergency assistance confirmed. $locText Please call local emergency services if you need immediate physical help."
+        _voicePromptBanner.value = msg
+        container.hapticManager.pulseUrgent(preferences.config.value.vibrationEnabled)
+        speakInstruction(msg)
+    }
+
+    fun announceUserProfile() {
+        val auth = _authState.value
+        val cfg = preferences.config.value
+        val accountPart = when {
+            auth.isAuthenticated && auth.currentUser != null ->
+                "Signed in as ${auth.currentUser.displayName}, email ${auth.currentUser.email}."
+            auth.isGuestMode ->
+                "Offline guest mode active. Sign in to sync reports and preferences."
+            else ->
+                "Not signed in."
+        }
+        val prefPart = "Voice guidance is ${if (cfg.voiceGuidanceEnabled) "on" else "off"}, nearby alert radius ${cfg.nearbyRadiusMeters} meters, minimum severity ${cfg.minSeverity}."
+        val full = "Your PathSense profile. $accountPart $prefPart"
+        _voicePromptBanner.value = full
+        speakInstruction(full)
+    }
+
+    private fun routeArrivalInstruction(route: String): String {
+        return when (route) {
+            Routes.AUTH -> "Sign in screen. Enter credentials, tap Continue Offline, or tap Speak Command."
+            Routes.HOME -> "Home screen. Say Start detection, Find nearby hazards, Start navigation, Report a hazard, Open my profile, or Open settings."
+            Routes.LIVE -> "Live camera hazard detection screen. Point rear camera along your path. Say Go back to stop."
+            Routes.NEARBY -> "Nearby hazards screen. Say Tell me about the next hazard, Repeat, or Go back."
+            Routes.ROUTE -> "Route navigation screen. Start Guided Walk or enter a destination. Say Next instruction or Stop navigation."
+            Routes.REPORT -> "Report hazard screen. Choose category and description or use Speak Command."
+            Routes.PROFILE -> "My profile screen. Reviewing your account and accessibility summary."
+            Routes.SETTINGS -> "Accessibility settings screen. Adjust speech speed, volume, language, contrast, or import ONNX model."
+            else -> "PathSense AI."
+        }
     }
 
     fun validateSavedSession() {
@@ -266,6 +930,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun logout() {
         viewModelScope.launch {
             stopDetectionSession()
+            stopRouteNavigation()
             container.authRepository.logout()
             _authState.update {
                 AuthUiState(
@@ -338,7 +1003,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val alert: PrioritizedAlert? = container.alertPrioritizer.selectNextAlert(
             hazards = ranked,
             nowMs = System.currentTimeMillis(),
-            baseCooldownMs = cfg.alertCooldownSeconds * 1000L
+            baseCooldownMs = cfg.alertCooldownSeconds * 1000L,
+            useAdvisoryWording = true
         )
 
         if (alert != null) {
@@ -357,7 +1023,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val topHazard = ranked.firstOrNull()
         val displayMsg = when {
             alert != null -> alert.message
-            topHazard != null -> HazardSpeechFormatter.formatDetectionAlert(topHazard)
+            topHazard != null -> HazardSpeechFormatter.formatAdvisoryDetectionAlert(topHazard)
             else -> "Path clear ahead."
         }
 
@@ -388,14 +1054,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshNearbyHazards(announceSummary: Boolean = false) {
+    fun refreshNearbyHazards(
+        announceSummary: Boolean = false,
+        categoryFilter: String? = _nearbyState.value.selectedCategoryFilter
+    ) {
         val gps = gpsState.value
         if (!gps.hasFix) {
-            _nearbyState.update {
-                it.copy(errorMessage = "Waiting for GPS lock before querying nearby hazards.")
+            val waitMsg = when (gps.status) {
+                com.pathsense.ai.data.model.GpsStatus.PERMISSION_REQUIRED ->
+                    "Location permission is denied. Enable GPS permission to search nearby hazards."
+                com.pathsense.ai.data.model.GpsStatus.DISABLED ->
+                    "GPS is disabled. Turn on location services to search nearby hazards."
+                else -> "Waiting for GPS lock before querying nearby hazards."
             }
+            _nearbyState.update { it.copy(errorMessage = waitMsg) }
             if (announceSummary) {
-                speakUrgent("Waiting for GPS location.")
+                speakUrgent(waitMsg)
             }
             return
         }
@@ -404,7 +1078,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = preferences.config.value
 
         viewModelScope.launch {
-            _nearbyState.update { it.copy(isLoading = true, errorMessage = null) }
+            _nearbyState.update {
+                it.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    selectedCategoryFilter = categoryFilter
+                )
+            }
             val result = container.hazardRepository.fetchNearbyHazards(
                 latitude = lat,
                 longitude = lon,
@@ -412,37 +1092,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 minSeverity = cfg.minSeverity
             )
             result.fold(
-                onSuccess = { hazards ->
+                onSuccess = { allHazards ->
                     lastNearbyPollLat = lat
                     lastNearbyPollLon = lon
                     lastNearbyPollMs = System.currentTimeMillis()
+                    val filtered = if (categoryFilter.isNullOrBlank()) {
+                        allHazards
+                    } else {
+                        allHazards.filter { it.category.equals(categoryFilter, ignoreCase = true) }
+                    }
                     _nearbyState.update {
                         it.copy(
-                            hazards = hazards,
+                            hazards = filtered,
+                            currentIndex = 0,
                             isLoading = false,
                             errorMessage = null,
                             lastSyncedAtMs = lastNearbyPollMs
                         )
                     }
+                    recomputeRouteGuidance(
+                        gps,
+                        container.compassProvider.headingDegrees.value,
+                        allHazards
+                    )
                     if (announceSummary) {
-                        readNearbyHazardsAloud(hazards)
+                        readNearbyHazardsAloud(filtered, categoryFilter)
                     } else if (_liveState.value.isDetecting) {
-                        announceNewlyApproachedHazard(hazards)
+                        announceNewlyApproachedHazard(allHazards)
                     }
                 },
                 onFailure = { err ->
+                    val errMsg = err.localizedMessage ?: "Network unavailable. Could not load nearby hazards from backend."
                     _nearbyState.update {
                         it.copy(
                             isLoading = false,
-                            errorMessage = err.localizedMessage ?: "Failed to load nearby hazards"
+                            errorMessage = errMsg
                         )
                     }
                     if (announceSummary) {
-                        speakUrgent("Could not load nearby hazards from backend.")
+                        speakUrgent("Could not reach the server to load nearby hazards. Offline navigation and camera detection remain available.")
                     }
                 }
             )
         }
+    }
+
+    fun clearNearbyCategoryFilter() {
+        _nearbyState.update { it.copy(selectedCategoryFilter = null) }
+        refreshNearbyHazards(announceSummary = false, categoryFilter = null)
+    }
+
+    fun announceCurrentNearbyHazard() {
+        val list = _nearbyState.value.hazards
+        if (list.isEmpty()) {
+            speakInstruction("No nearby hazards loaded.")
+            return
+        }
+        val idx = _nearbyState.value.currentIndex.coerceIn(0, list.lastIndex)
+        val hazard = list[idx]
+        val text = "Hazard ${idx + 1} of ${list.size}. " +
+            HazardSpeechFormatter.formatNearbyHazardAlert(hazard, gpsState.value.accuracyMeters)
+        _voicePromptBanner.value = text
+        speakInstruction(text)
+    }
+
+    fun announceNextNearbyHazard() {
+        val list = _nearbyState.value.hazards
+        if (list.isEmpty()) {
+            speakInstruction("No nearby hazards found. Try saying Find nearby hazards.")
+            return
+        }
+        val nextIdx = (_nearbyState.value.currentIndex + 1) % list.size
+        _nearbyState.update { it.copy(currentIndex = nextIdx) }
+        val prefix = if (nextIdx == 0 && list.size > 1) "Wrapped to first hazard. " else ""
+        val hazard = list[nextIdx]
+        val text = prefix + "Hazard ${nextIdx + 1} of ${list.size}. " +
+            HazardSpeechFormatter.formatNearbyHazardAlert(hazard, gpsState.value.accuracyMeters)
+        _voicePromptBanner.value = text
+        speakInstruction(text)
     }
 
     private fun announceNewlyApproachedHazard(hazards: List<HazardRead>) {
@@ -453,7 +1180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 hazard.id !in announcedNearbyIds
         } ?: return
         announcedNearbyIds.add(closeHigh.id)
-        val msg = HazardSpeechFormatter.formatNearbyHazardAlert(closeHigh)
+        val msg = HazardSpeechFormatter.formatNearbyHazardAlert(closeHigh, gpsState.value.accuracyMeters)
         ttsEngine.speakHazardAlert(
             text = msg,
             urgent = false,
@@ -461,15 +1188,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun readNearbyHazardsAloud(hazards: List<HazardRead> = _nearbyState.value.hazards) {
+    fun readNearbyHazardsAloud(
+        hazards: List<HazardRead> = _nearbyState.value.hazards,
+        categoryFilter: String? = _nearbyState.value.selectedCategoryFilter
+    ) {
+        val accuracy = gpsState.value.accuracyMeters
         if (hazards.isEmpty()) {
-            speakUrgent("No community hazards reported within ${preferences.config.value.nearbyRadiusMeters} meters.")
+            val catLabel = categoryFilter?.let { HazardSpeechFormatter.formatReadableClass(it).lowercase() }
+            val msg = if (catLabel != null) {
+                "No $catLabel hazards reported within ${preferences.config.value.nearbyRadiusMeters} meters."
+            } else {
+                "No community hazards reported within ${preferences.config.value.nearbyRadiusMeters} meters."
+            }
+            _voicePromptBanner.value = msg
+            speakInstruction(msg)
             return
         }
-        val topThree = hazards.take(3).joinToString(" ") {
-            HazardSpeechFormatter.formatNearbyHazardAlert(it)
+        val countWord = if (hazards.size == 1) "One hazard" else "${hazards.size} hazards"
+        val top = hazards.take(2).joinToString(" ") {
+            HazardSpeechFormatter.formatNearbyHazardAlert(it, accuracy)
         }
-        speakUrgent("${hazards.size} nearby hazards found. $topThree")
+        val msg = "$countWord detected nearby. $top Say Tell me about the next hazard for more."
+        _voicePromptBanner.value = msg
+        speakInstruction(msg)
     }
 
     fun submitCommunityReport(
@@ -477,7 +1218,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         description: String,
         severity: String,
         direction: String?,
-        distanceCategory: String?
+        distanceCategory: String?,
+        spokenSuccessOverride: String? = null
     ) {
         val gps = gpsState.value
         if (!gps.hasFix) {
@@ -513,18 +1255,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.fold(
                 onSuccess = { submission ->
                     val dupCount = submission.possibleDuplicateIds.size
-                    val msg = if (dupCount > 0) {
-                        "Report submitted. $dupCount similar report nearby flagged for review."
+                    val msg = spokenSuccessOverride ?: if (dupCount > 0) {
+                        "Your report has been submitted. $dupCount similar report nearby flagged for review."
                     } else {
-                        "Hazard report submitted to PathSense backend."
+                        "Your report has been submitted."
                     }
                     _reportState.update { it.copy(isSubmitting = false, successMessage = msg) }
+                    _voicePromptBanner.value = msg
                     speakUrgent(msg)
                     refreshNearbyHazards(announceSummary = false)
                 },
                 onFailure = { err ->
-                    val msg = err.localizedMessage ?: "Failed to submit report"
+                    val msg = err.localizedMessage ?: "Network unavailable. Could not submit report."
                     _reportState.update { it.copy(isSubmitting = false, errorMessage = msg) }
+                    _voicePromptBanner.value = msg
                     speakUrgent(msg)
                 }
             )
@@ -614,7 +1358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testVoiceAndVibration() {
         val cfg = preferences.config.value
         ttsEngine.speakHazardAlert(
-            text = "PathSense voice and haptic check. Pothole detected ahead.",
+            text = "PathSense voice and haptic check. Warning! Pothole detected ahead.",
             urgent = true,
             voiceEnabled = true
         )
@@ -633,6 +1377,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun speakInstruction(text: String) {
+        ttsEngine.speakInstruction(
+            text = text,
+            voiceEnabled = preferences.config.value.voiceGuidanceEnabled,
+            flush = true
+        )
+    }
+
     private fun announceUi(text: String) {
         val cfg = preferences.config.value
         ttsEngine.speakUiAnnouncement(
@@ -644,7 +1396,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncTtsParameters() {
         val cfg = preferences.config.value
-        ttsEngine.updateVoiceParameters(cfg.speechRate, cfg.speechPitch)
+        ttsEngine.updateVoiceParameters(
+            rate = cfg.speechRate,
+            pitch = cfg.speechPitch,
+            volume = cfg.speechVolume,
+            langTag = cfg.speechLanguageTag
+        )
     }
 
     private fun loadCategories() {
@@ -680,6 +1437,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         gpsProvider.stop()
+        container.compassProvider.stop()
+        voiceRecognitionManager.cancelAndDestroy()
         ttsEngine.shutdown()
         detector.close()
     }

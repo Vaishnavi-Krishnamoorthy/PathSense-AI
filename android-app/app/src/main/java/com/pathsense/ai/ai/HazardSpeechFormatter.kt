@@ -51,6 +51,22 @@ object HazardSpeechFormatter {
         }
     }
 
+    /**
+     * Voice-first advisory phrasing emphasizing severity & safe caution for blind pedestrians.
+     */
+    fun formatAdvisoryDetectionAlert(hazard: DetectedHazard): String {
+        val base = formatDetectionAlert(hazard)
+        return when {
+            hazard.severity == HazardSeverity.CRITICAL ->
+                "High-severity hazard detected. $base Please stop and check carefully."
+            hazard.severity == HazardSeverity.HIGH ->
+                "Warning! $base"
+            hazard.className == "other_sidewalk_obstacle" && hazard.direction == HazardDirection.CENTER ->
+                "Obstacle detected. Please proceed carefully."
+            else -> base
+        }
+    }
+
     fun formatReadableClass(className: String): String {
         return when (className) {
             "open_manhole" -> "Open Manhole"
@@ -66,15 +82,28 @@ object HazardSpeechFormatter {
         }
     }
 
-    fun formatNearbyHazardAlert(hazard: HazardRead): String {
+    fun formatNearbyHazardAlert(
+        hazard: HazardRead,
+        gpsAccuracyMeters: Float? = null
+    ): String {
         val name = formatReadableClass(hazard.category).lowercase()
-        val dist = hazard.distanceM?.roundToInt()?.let { "$it meters away" } ?: "nearby"
-        val dir = hazard.direction?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+        val reliableGps = gpsAccuracyMeters == null || gpsAccuracyMeters <= 50f
+        val dist = when {
+            hazard.distanceM == null -> "distance unavailable"
+            reliableGps -> "${hazard.distanceM.roundToInt()} meters away"
+            else -> "approximate distance ${hazard.distanceM.roundToInt()} meters"
+        }
+        val dir = if (reliableGps) {
+            hazard.direction?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+        } else {
+            ""
+        }
+        val severityLabel = hazard.severity.lowercase()
         val prefix = if (HazardSeverity.fromWire(hazard.severity).rank >= HazardSeverity.HIGH.rank) {
-            "Urgent nearby hazard"
+            "High-severity nearby hazard"
         } else {
             "Nearby hazard"
         }
-        return "$prefix: $name$dir, $dist."
+        return "$prefix: $name, severity $severityLabel$dir, $dist."
     }
 }

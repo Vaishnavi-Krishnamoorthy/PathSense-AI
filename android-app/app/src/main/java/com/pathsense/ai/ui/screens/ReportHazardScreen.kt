@@ -26,6 +26,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,11 +62,20 @@ fun ReportHazardScreen(
     onClearMessages: () -> Unit,
     onBack: () -> Unit
 ) {
-    var selectedCategory by rememberSaveable { mutableStateOf(categories.firstOrNull()?.slug ?: "pothole") }
+    var selectedCategory by rememberSaveable { mutableStateOf(reportState.prefilledCategory.ifBlank { categories.firstOrNull()?.slug ?: "pothole" }) }
     var selectedSeverity by rememberSaveable { mutableStateOf("HIGH") }
     var selectedDirection by rememberSaveable { mutableStateOf("center") }
     var selectedDistance by rememberSaveable { mutableStateOf("near") }
-    var description by rememberSaveable { mutableStateOf("") }
+    var description by rememberSaveable { mutableStateOf(reportState.prefilledDescription) }
+
+    LaunchedEffect(reportState.prefilledCategory, reportState.prefilledDescription) {
+        if (reportState.prefilledCategory.isNotBlank()) {
+            selectedCategory = reportState.prefilledCategory
+        }
+        if (reportState.prefilledDescription.isNotBlank()) {
+            description = reportState.prefilledDescription
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose { onClearMessages() }

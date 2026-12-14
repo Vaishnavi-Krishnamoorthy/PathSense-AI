@@ -13,6 +13,10 @@ data class AccessibilityConfig(
     val voiceGuidanceEnabled: Boolean = true,
     val speechRate: Float = 1.15f,
     val speechPitch: Float = 1.0f,
+    val speechVolume: Float = 1.0f,
+    val speechLanguageTag: String = "en-US",
+    val voiceNavigationHintsEnabled: Boolean = true,
+    val preferOfflineSpeech: Boolean = true,
     val vibrationEnabled: Boolean = true,
     val ultraHighContrast: Boolean = false,
     val largeTextBoost: Boolean = false,
@@ -92,6 +96,10 @@ class SessionPreferences(context: Context) {
             .putBoolean(KEY_VOICE_ENABLED, next.voiceGuidanceEnabled)
             .putFloat(KEY_SPEECH_RATE, next.speechRate)
             .putFloat(KEY_SPEECH_PITCH, next.speechPitch)
+            .putFloat(KEY_SPEECH_VOLUME, next.speechVolume)
+            .putString(KEY_SPEECH_LANG, next.speechLanguageTag)
+            .putBoolean(KEY_VOICE_NAV_HINTS, next.voiceNavigationHintsEnabled)
+            .putBoolean(KEY_PREFER_OFFLINE_STT, next.preferOfflineSpeech)
             .putBoolean(KEY_VIBRATION, next.vibrationEnabled)
             .putBoolean(KEY_ULTRA_CONTRAST, next.ultraHighContrast)
             .putBoolean(KEY_LARGE_TEXT, next.largeTextBoost)
@@ -130,6 +138,10 @@ class SessionPreferences(context: Context) {
             voiceGuidanceEnabled = settingsPrefs.getBoolean(KEY_VOICE_ENABLED, true),
             speechRate = settingsPrefs.getFloat(KEY_SPEECH_RATE, 1.15f),
             speechPitch = settingsPrefs.getFloat(KEY_SPEECH_PITCH, 1.0f),
+            speechVolume = settingsPrefs.getFloat(KEY_SPEECH_VOLUME, 1.0f).coerceIn(0.2f, 1.0f),
+            speechLanguageTag = settingsPrefs.getString(KEY_SPEECH_LANG, "en-US") ?: "en-US",
+            voiceNavigationHintsEnabled = settingsPrefs.getBoolean(KEY_VOICE_NAV_HINTS, true),
+            preferOfflineSpeech = settingsPrefs.getBoolean(KEY_PREFER_OFFLINE_STT, true),
             vibrationEnabled = settingsPrefs.getBoolean(KEY_VIBRATION, true),
             ultraHighContrast = settingsPrefs.getBoolean(KEY_ULTRA_CONTRAST, false),
             largeTextBoost = settingsPrefs.getBoolean(KEY_LARGE_TEXT, false),
@@ -173,6 +185,10 @@ class SessionPreferences(context: Context) {
         private const val KEY_VOICE_ENABLED = "voice_enabled"
         private const val KEY_SPEECH_RATE = "speech_rate"
         private const val KEY_SPEECH_PITCH = "speech_pitch"
+        private const val KEY_SPEECH_VOLUME = "speech_volume"
+        private const val KEY_SPEECH_LANG = "speech_language_tag"
+        private const val KEY_VOICE_NAV_HINTS = "voice_navigation_hints"
+        private const val KEY_PREFER_OFFLINE_STT = "prefer_offline_stt"
         private const val KEY_VIBRATION = "vibration_enabled"
         private const val KEY_ULTRA_CONTRAST = "ultra_contrast"
         private const val KEY_LARGE_TEXT = "large_text"

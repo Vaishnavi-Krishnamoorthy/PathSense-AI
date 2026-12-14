@@ -15,6 +15,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SettingsAccessibility
 import androidx.compose.material.icons.filled.Warning
@@ -52,8 +54,10 @@ fun HomeScreen(
     lastSpokenText: String?,
     config: AccessibilityConfig,
     onStartDetection: () -> Unit,
+    onOpenRouteNavigation: () -> Unit,
     onOpenNearbyHazards: () -> Unit,
     onOpenReportHazard: () -> Unit,
+    onOpenProfile: () -> Unit,
     onOpenSettings: () -> Unit,
     onRepeatLastAlert: () -> Unit,
     onTestVoice: () -> Unit,
@@ -162,6 +166,13 @@ fun HomeScreen(
             AccessibleSectionHeading(text = "Navigation & Safety Tools")
 
             AccessibleSecondaryButton(
+                label = "Start Route Navigation",
+                subtitle = "Spoken turn-by-turn guidance and route hazard warnings",
+                icon = Icons.Default.Navigation,
+                onClick = onOpenRouteNavigation
+            )
+
+            AccessibleSecondaryButton(
                 label = "Nearby Hazards ($nearbyCount)",
                 subtitle = "Listen to and verify hazards near your GPS position",
                 icon = Icons.Default.LocationOn,
@@ -173,6 +184,13 @@ fun HomeScreen(
                 subtitle = "Log pothole, blocked path, or construction at current GPS",
                 icon = Icons.Default.AddLocationAlt,
                 onClick = onOpenReportHazard
+            )
+
+            AccessibleSecondaryButton(
+                label = "My Profile",
+                subtitle = "Hear your account details and active accessibility settings",
+                icon = Icons.Default.Person,
+                onClick = onOpenProfile
             )
 
             Row(

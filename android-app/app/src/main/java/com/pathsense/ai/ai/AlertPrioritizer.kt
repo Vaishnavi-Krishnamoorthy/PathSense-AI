@@ -54,7 +54,8 @@ class AlertPrioritizer(
     fun selectNextAlert(
         hazards: List<DetectedHazard>,
         nowMs: Long = System.currentTimeMillis(),
-        baseCooldownMs: Long = 4_000L
+        baseCooldownMs: Long = 4_000L,
+        useAdvisoryWording: Boolean = false
     ): PrioritizedAlert? {
         if (hazards.isEmpty()) return null
         val ranked = rank(hazards)
@@ -77,10 +78,16 @@ class AlertPrioritizer(
             lastSpokenByKey[key] = SpokenRecord(timestampMs = nowMs, severityRank = candidate.severity.rank)
             lastGlobalSpokenMs = nowMs
 
+            val msg = if (useAdvisoryWording) {
+                HazardSpeechFormatter.formatAdvisoryDetectionAlert(candidate)
+            } else {
+                HazardSpeechFormatter.formatDetectionAlert(candidate)
+            }
+
             return PrioritizedAlert(
                 hazard = candidate,
                 score = score(candidate),
-                message = HazardSpeechFormatter.formatDetectionAlert(candidate),
+                message = msg,
                 interruptCurrent = isUrgent,
                 triggerUrgentVibration = isUrgent
             )

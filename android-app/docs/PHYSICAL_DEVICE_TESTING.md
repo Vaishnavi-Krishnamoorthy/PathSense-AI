@@ -32,8 +32,11 @@ Either:
    .\gradlew.bat installDebug
    ```
 4. Verify all core flows on device:
-   - Grant Camera and Fine Location permissions.
+   - Grant Camera, Microphone (`RECORD_AUDIO`), and Fine Location permissions.
+   - Verify welcome TTS announcement (`"Welcome to PathSense AI."`) and **Voice Command Dock** (`Speak Command` + `Help`).
+   - Test voice commands: `"Find nearby hazards"`, `"Are there any potholes nearby?"`, `"Tell me about the next hazard"`, `"Report a pothole"` → describe → `"Yes"`, `"Start navigation"`, `"Open my profile"`, `"Open settings"`, `"Go back"`, `"Help me"`.
+   - Test offline speech recognition by turning on Airplane Mode and saying `"Help me"`, `"Go back"`, `"Repeat"`, and `"Emergency assistance"` → `"Confirm emergency"`.
    - Confirm live CameraX preview and ONNX latency badge (`ONNX: XX ms`).
-   - Confirm directional audio alerts (`"Obstacle ahead."`, `"Motorcycle on your right."`, `"Pothole detected ahead."`, `"Path blocked on your left."`, `"Step down ahead."`).
-   - Enable **TalkBack** (`Settings → Accessibility → TalkBack`) and navigate Home, Nearby Hazards, Report Hazard, and Settings screens.
+   - Confirm directional & high-severity audio alerts (`"Warning! Pothole detected ahead."`, `"Motorcycle on your right."`, `"Path blocked on your left."`, `"Step down ahead."`).
+   - Enable **TalkBack** (`Settings → Accessibility → TalkBack`) and navigate Home, Route Guidance, Nearby Hazards, Report Hazard, Profile, and Settings screens.
    - Verify GPS lock outdoors and test Nearby Hazards + Community Report submission.
