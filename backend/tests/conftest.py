@@ -1,7 +1,36 @@
 import os
+from pathlib import Path
+
+from dotenv import dotenv_values
+from sqlalchemy.engine import make_url
+
+
+def resolve_test_database_url(test_database_url: str | None) -> str:
+    """Allow destructive test fixtures only on the isolated local test database."""
+    if not test_database_url:
+        return "sqlite+pysqlite:///:memory:"
+
+    try:
+        url = make_url(test_database_url)
+    except Exception:
+        raise RuntimeError("TEST_DATABASE_URL must be a valid SQLAlchemy URL") from None
+
+    if url.drivername != "postgresql+psycopg":
+        raise RuntimeError("TEST_DATABASE_URL must use postgresql+psycopg")
+    if url.database != "pathsense_test":
+        raise RuntimeError("PostgreSQL tests are restricted to the pathsense_test database")
+    if url.host not in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError("PostgreSQL tests are restricted to a local database host")
+    return test_database_url
+
+
+backend_dir = Path(__file__).resolve().parents[1]
+local_test_url = os.environ.get("PATHSENSE_TEST_DATABASE_URL") or dotenv_values(backend_dir / ".env").get(
+    "TEST_DATABASE_URL"
+)
 
 os.environ["APP_ENV"] = "test"
-os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
+os.environ["DATABASE_URL"] = resolve_test_database_url(local_test_url)
 os.environ["JWT_SECRET_KEY"] = "test-secret-key-for-pathsense-only"
 os.environ["ACCESS_TOKEN_EXPIRE_MINUTES"] = "60"
 os.environ["RATE_LIMIT_PER_MINUTE"] = "1000"
